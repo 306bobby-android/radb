@@ -239,14 +239,23 @@ func (d *Device) deadline(ctx context.Context) (context.Context, context.CancelF
 	return context.WithTimeout(ctx, d.Timeout)
 }
 
+// sendTimeout bounds one write. A bootloader may take minutes to answer, which
+// is what Timeout allows for, but it takes what it is sent at once: a command
+// is 64 bytes and a download goes to RAM. One that will not is wedged, and
+// waiting longer only keeps every other client queued behind the write.
+const sendTimeout = 30 * time.Second
+
 // Send writes b to the bulk OUT endpoint, looping until it is all committed.
 func (d *Device) Send(ctx context.Context, b []byte) error {
 	for len(b) > 0 {
-		n, err := func() (int, error) {
-			tctx, cancel := d.deadline(ctx)
-			defer cancel()
-			return d.out.WriteContext(tctx, b)
-		}()
+		tctx, cancel := context.WithTimeout(ctx, sendTimeout)
+		n, err := d.out.WriteContext(tctx, b)
+		stalled := errors.Is(tctx.Err(), context.DeadlineExceeded)
+		cancel()
+		if err != nil && stalled {
+			return fmt.Errorf("usb write: the device took nothing for %s; it has stopped listening "+
+				"and most likely needs rebooting", sendTimeout)
+		}
 		if err != nil {
 			return fmt.Errorf("usb write: %w", err)
 		}

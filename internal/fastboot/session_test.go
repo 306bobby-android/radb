@@ -45,6 +45,58 @@ func (f *fakeBoot) InPacketSize() int {
 	return f.pkt
 }
 
+// dribble hands a stream over a few bytes at a time, as a socket may.
+type dribble struct {
+	r io.Reader
+	n int
+}
+
+func (d *dribble) Read(b []byte) (int, error) {
+	if len(b) > d.n {
+		b = b[:d.n]
+	}
+	return d.r.Read(b)
+}
+
+// chunkBoot records the size of every write to the bulk OUT endpoint.
+type chunkBoot struct {
+	fakeBoot
+	writes []int
+}
+
+func (c *chunkBoot) Send(ctx context.Context, b []byte) error {
+	c.writes = append(c.writes, len(b))
+	return c.fakeBoot.Send(ctx, b)
+}
+
+// fastbootd ends a download at the first short packet, so however raggedly the
+// payload arrives, only its last write may be anything but a whole chunk.
+func TestDownloadWritesWholeChunksHoweverThePayloadArrives(t *testing.T) {
+	payload := bytes.Repeat([]byte{0xa5}, 2*dataChunk+777)
+	boot := &chunkBoot{fakeBoot: fakeBoot{replies: [][]byte{
+		[]byte(fmt.Sprintf("DATA%08x", len(payload))),
+		[]byte("OKAY"),
+	}}}
+	client := append(pkt([]byte(fmt.Sprintf("download:%08x", len(payload)))), pkt(payload[:1000])...)
+	client = append(client, pkt(payload[1000:])...)
+
+	var wire bytes.Buffer
+	s := NewSession(boot,
+		NewPacketReader(&dribble{r: bytes.NewReader(client), n: 4099}),
+		NewPacketWriter(&wire),
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err := s.Serve(context.Background()); err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+	want := []int{len("download:00000000"), dataChunk, dataChunk, 777}
+	if fmt.Sprint(boot.writes) != fmt.Sprint(want) {
+		t.Errorf("writes to the bootloader were %v; want %v", boot.writes, want)
+	}
+	if !bytes.HasSuffix(boot.sent.Bytes(), payload) {
+		t.Error("payload was not delivered intact")
+	}
+}
+
 // pkt frames b the way a fastboot client would.
 func pkt(b []byte) []byte {
 	var hdr [8]byte

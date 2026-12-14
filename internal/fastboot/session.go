@@ -114,6 +114,11 @@ func (s *Session) command(ctx context.Context, cmd string) error {
 			if err != nil {
 				return err
 			}
+			// The verdict on a big transfer can be minutes away, and until
+			// then this is the only sign that anything is happening.
+			if size >= 16<<20 {
+				s.log.Info("fastboot data", "cmd", clipStr(cmd), "bytes", size)
+			}
 			if err := s.dataPhase(ctx, cmd, size); err != nil {
 				s.log.Warn("fastboot", "cmd", clipStr(cmd), "data", size, "err", err)
 				return err
@@ -187,25 +192,33 @@ func (s *Session) hostToDevice(ctx context.Context, size uint64) error {
 	buf := make([]byte, dataChunk)
 	var moved uint64
 	for moved < size {
-		if s.r.Left() == 0 {
-			if _, err := s.r.Next(); err != nil {
-				return fmt.Errorf("read download payload after %d of %d bytes: %w", moved, size, err)
-			}
-		}
 		want := uint64(len(buf))
 		if rem := size - moved; rem < want {
 			want = rem
 		}
-		n, err := s.r.Read(buf[:want])
-		if n > 0 {
-			if err := s.dev.Send(ctx, buf[:n]); err != nil {
-				return err
+		// Every write but the last has to be a whole chunk. A write that is not
+		// a multiple of the endpoint's packet size ends in a short packet, and
+		// userspace fastbootd takes a short packet as the end of the payload:
+		// it fails the download, reads the rest as commands, and wedges once
+		// nobody collects its complaints. A socket hands data over in whatever
+		// pieces the network delivered, so they are gathered up first.
+		var have uint64
+		for have < want {
+			if s.r.Left() == 0 {
+				if _, err := s.r.Next(); err != nil {
+					return fmt.Errorf("read download payload after %d of %d bytes: %w", moved+have, size, err)
+				}
 			}
-			moved += uint64(n)
+			n, err := s.r.Read(buf[have:want])
+			have += uint64(n)
+			if err != nil && !errors.Is(err, io.EOF) {
+				return fmt.Errorf("read download payload after %d of %d bytes: %w", moved+have, size, err)
+			}
 		}
-		if err != nil && !errors.Is(err, io.EOF) {
-			return fmt.Errorf("read download payload after %d of %d bytes: %w", moved, size, err)
+		if err := s.dev.Send(ctx, buf[:want]); err != nil {
+			return err
 		}
+		moved += want
 	}
 	return nil
 }
