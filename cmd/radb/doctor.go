@@ -3,10 +3,8 @@ package main
 import (
 	"flag"
 	"fmt"
-	"io"
 	"net"
 	"os/exec"
-	"strconv"
 	"strings"
 	"time"
 
@@ -34,7 +32,8 @@ func doctor(args []string) error {
 	fmt.Println()
 	fmt.Println("On the remote machine:")
 	fmt.Printf("  export ADB_SERVER_SOCKET=tcp:127.0.0.1:%d\n", *adbPort)
-	fmt.Printf("  export RADB_FASTBOOT=tcp:127.0.0.1:%d\n", *fbPort)
+	fmt.Printf("  export FASTBOOT_DEVICE=tcp:127.0.0.1:%d\n", *fbPort)
+	fmt.Println("  (radb ssh USER@HOST sets both and opens the shell for you)")
 	if adbVer != "" {
 		fmt.Println()
 		fmt.Printf("  The remote adb client should be %s. A client that disagrees about the\n", adbVer)
@@ -57,26 +56,11 @@ func checkProxy(port int) {
 		return
 	}
 	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(3 * time.Second))
-
-	req := "radb:status"
-	if _, err := fmt.Fprintf(conn, "%04x%s", len(req), req); err != nil {
-		bad("adb proxy on %s did not accept a status request: %v", addr, err)
-		return
-	}
-	buf := make([]byte, 8192)
-	n, _ := io.ReadFull(conn, buf[:8])
-	if n < 8 || string(buf[:4]) != "OKAY" {
+	answered, body, err := adbproxy.Ask(conn, adbproxy.StatusService)
+	if err != nil || !answered {
 		bad("something is listening on %s but it is not the radb proxy", addr)
 		return
 	}
-	size, err := strconv.ParseUint(string(buf[4:8]), 16, 32)
-	if err != nil {
-		bad("adb proxy on %s sent a malformed reply", addr)
-		return
-	}
-	body := make([]byte, size)
-	io.ReadFull(conn, body)
 
 	lines := strings.Split(strings.TrimSpace(string(body)), "\n")
 	ok("adb proxy on %s: %s", addr, lines[0])

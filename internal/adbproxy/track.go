@@ -94,6 +94,14 @@ func (p *Proxy) update(now map[string]string) {
 			p.log().Info("adb device changed state", "serial", serial, "from", old, "to", now[serial])
 		}
 	}
+	for _, serial := range sortedKeys(now) {
+		if was[serial] == now[serial] {
+			continue
+		}
+		if advice := stateAdvice(now[serial]); advice != "" {
+			p.log().Warn(advice, "serial", serial, "state", now[serial])
+		}
+	}
 	for _, serial := range sortedKeys(was) {
 		if _, still := now[serial]; !still {
 			p.log().Info("adb device disconnected", "serial", serial, "was", was[serial])
@@ -106,4 +114,19 @@ func (p *Proxy) Devices() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return sortedKeys(p.devs)
+}
+
+// stateAdvice says what to do about a device adb can see but not use. Each of
+// these reaches the remote side as a bare word in `adb devices`, in front of
+// someone who cannot see the phone.
+func stateAdvice(state string) string {
+	switch state {
+	case "unauthorized":
+		return "the device is waiting for USB debugging to be allowed: unlock it and accept the prompt on its screen"
+	case "offline":
+		return "the device is attached but not answering adb; replugging it usually clears this"
+	case "no", "noperm": // "no permissions", split on its space
+		return "this user may not open the device over USB; a udev rule for it is missing"
+	}
+	return ""
 }

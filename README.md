@@ -37,11 +37,50 @@ On the remote server:
 
 - `adb` and `fastboot` from platform-tools
 - `adb version` must report the same number as it does on the device host
-- optionally `shim/rfastboot`, a single shell script, copied anywhere on `PATH`
+- optionally `shim/rfastboot`, a single shell script, for a `fastboot` too old
+  to read `FASTBOOT_DEVICE`
 
 ## Use
 
-One command on the device host:
+### With a shell: `radb ssh`
+
+Where you would type `ssh me@build-box`, type this instead, on the machine the
+device is plugged into:
+
+    radb ssh me@build-box
+
+You land in your usual login shell on build-box, and in that shell `adb` and
+`fastboot` are the device on your desk:
+
+    adb shell getprop ro.product.model
+    adb push ./build/app.apk /data/local/tmp/
+    fastboot flash boot boot.img
+
+Nothing is installed or changed on build-box. Log out and the link is gone.
+
+What it does, in order: starts the adb server here if it is not up, then the
+adb proxy and the fastboot bridge; opens the ssh tunnel, stopping a stale adb
+server on build-box if one holds the port (see below); checks the link end to
+end; and only then opens the shell, with `ADB_SERVER_SOCKET` and
+`FASTBOOT_DEVICE` already set in it. The shell rides the tunnel's ssh
+connection, so there is one login, not two.
+
+radb's log would trample the remote shell if both wrote to your terminal, so it
+is shown while the link is being made and then goes to a file for the rest of
+the session -- `~/.cache/radb/ssh-build-box.log`, or wherever `-log` says. The
+path is printed as the shell opens; `tail -f` it in another terminal to watch
+commands cross.
+
+There is no idle timeout in this mode: the session is the lifetime. Anything
+after the destination is handed to ssh for both the tunnel and the shell, so
+`radb ssh me@build-box -p 2222 -A` behaves as you would expect, and radb exits
+with the shell's exit status.
+
+Only the shell radb opens has the variables set. Something else on build-box
+that should use the device -- a second terminal, a build job, an agent -- needs
+the two `export` lines from `radb remote-env`, or a link of its own:
+
+### Without a shell: `radb link`
 
     radb link me@build-box
 
@@ -49,6 +88,62 @@ That starts the adb server if it is not up, the adb proxy on 5038, the fastboot
 bridge on 5554, and an ssh reverse tunnel that reconnects on its own. The real
 adb server keeps 5037 to itself, so anything local carries on unaffected; the
 tunnel points the remote's 5037 at the proxy and its 5554 at the bridge.
+
+Anything after the destination is handed to ssh, and wins over radb's own ssh
+defaults: `radb link me@build-box -p 2222 -i ~/.ssh/lab`.
+
+Once ssh is up, radb goes out through it and back in through the forwarded adb
+port, and only then says the link is up -- followed by exactly what to type on
+the other machine:
+
+    14:02:09  connecting  to=me@build-box forwards="[adb:5037->5038 fastboot:5554->5554]"
+    14:02:10  link is up  to=me@build-box
+
+    The device attached here can now be driven from build-box:
+
+        export ADB_SERVER_SOCKET=tcp:127.0.0.1:5037
+        export FASTBOOT_DEVICE=tcp:127.0.0.1:5554
+        adb devices
+        fastboot getvar product
+        adb connect radb-shutdown        # ends this link from there
+
+A link that has been up is rebuilt, with backoff, whenever it drops. One that
+never comes up at all -- a mistyped host, a rejected key -- ends radb at once
+with ssh's own message, rather than being retried at a terminal nobody is
+reading.
+
+### An adb server already on the remote machine
+
+Anyone who has ever run `adb` on the remote machine has left an adb server
+behind on port 5037, which is the port the tunnel has to put there. ssh cannot
+bind it, and the link used to fail until someone logged in and ran
+`adb kill-server` by hand.
+
+`radb ssh` and `radb link` now do that themselves. When ssh reports the port taken, radb opens a
+second ssh session to look at what holds it, and:
+
+- **an adb server** is stopped, exactly as `adb kill-server` would, and the
+  link goes straight back in:
+
+      14:02:09  ssh: Error: remote port forwarding failed for listen port 5037
+      14:02:09  warning: an adb server is already running on the remote machine and holds the port the link needs; stopping it  host=build-box port=5037 version=41
+      14:02:10  remote adb server stopped; the port is free  host=build-box port=5037
+      14:02:10  link is up  to=me@build-box
+
+- **another radb link** is left alone and named, with how to end it;
+- **anything else** is left alone and reported as not being adb.
+
+It is done by speaking adb's own protocol down the ssh connection, so it needs
+no `adb` on the remote `PATH` and runs no command in the remote shell.
+
+Stopping that server disconnects any device it was serving -- one plugged into
+the remote machine itself, or reached with `adb connect`. If the remote machine
+has devices of its own worth keeping, pass `-takeover=false` and give the link a
+port to itself with `-adb-port 5039`; the remote side then selects the lent
+device with `ADB_SERVER_SOCKET=tcp:127.0.0.1:5039`.
+
+The fastboot port is never fought over. If 5554 is taken -- it is also the
+Android emulator's console port -- radb says so and `-fastboot-port` moves it.
 
 `radb serve` runs just the local half, for when something else -- a VPN, a
 systemd unit, your own ssh -- carries the ports. `radb link -serve=false` is the
@@ -60,11 +155,11 @@ Either of them gives up after twenty minutes of being no use to anyone; see
 Then on the remote server:
 
     export ADB_SERVER_SOCKET=tcp:127.0.0.1:5037
-    export RADB_FASTBOOT=tcp:127.0.0.1:5554
+    export FASTBOOT_DEVICE=tcp:127.0.0.1:5554
 
     adb shell getprop ro.product.model
     adb push ./build/app.apk /data/local/tmp/
-    fastboot -s "$RADB_FASTBOOT" getvar product
+    fastboot getvar product
 
 Use `127.0.0.1` rather than `localhost`: ssh binds the forward on IPv4 only, so
 a client that resolves `localhost` to `::1` first will find nothing there.
@@ -73,16 +168,18 @@ Nothing special is needed in the server's sshd config. The forwards bind its
 loopback, which stock `AllowTcpForwarding yes` and `GatewayPorts no` already
 permit.
 
-`radb doctor` checks each moving part and prints the remote-side setup.
+`radb doctor` checks each moving part and prints the remote-side setup, and
+`radb devices` lists what is attached in either mode.
 
 ### rfastboot
 
-`adb` picks the device up from the environment, but `fastboot` has no equivalent
-variable -- it only takes a device on the command line, so `-s` has to be on
-every invocation, and forgetting it produces `no devices/emulators found`, which
-reads like an unplugged phone rather than a missing flag.
+Current `fastboot` reads its device from `FASTBOOT_DEVICE`, which is what radb
+sets. One too old to know that variable only takes a device on the command
+line, so `-s` has to be on every invocation, and forgetting it produces
+`no devices/emulators found`, which reads like an unplugged phone rather than a
+missing flag.
 
-`shim/rfastboot` supplies it:
+For that case `shim/rfastboot` supplies it:
 
     rfastboot getvar product
     rfastboot flash boot boot.img
@@ -95,44 +192,56 @@ own USB devices behaves normally. An explicit `-s` passes straight through, and
 ## What the log says
 
 radb runs on the device host, and its stderr is the only place either half of
-the link reports anything. There are four kinds of line.
+the link reports anything. Each line is the time, what happened, then the
+particulars; warnings say so and, on a terminal, are coloured. There are four
+kinds of line.
 
 A device arriving or leaving, in either mode. The adb half rides the adb
 server's own `host:track-devices`; the fastboot half is a poll of USB every few
 seconds, because a bootloader is invisible to adb and nothing else would
 mention it:
 
-    msg="adb device connected"    serial=56161FDCH005V4 state=device
-    msg="adb device disconnected" serial=56161FDCH005V4 was=device
-    msg="bootloader connected"    serial=56161FDCH005V4 usb=7-1
+    14:02:11  adb device connected  serial=56161FDCH005V4 state=device
+    14:07:40  adb device disconnected  serial=56161FDCH005V4 was=device
+    14:07:52  bootloader connected  serial=56161FDCH005V4 usb=7-1
+
+A device adb can see but not use is called out with what to do about it, since
+the remote side only ever gets the bare word:
+
+    14:02:11  warning: the device is waiting for USB debugging to be allowed: unlock it and accept the prompt on its screen  serial=56161FDCH005V4 state=unauthorized
+
+and so is having no device at all a few seconds after starting.
 
 Each adb command, with what the server made of it. The service a client asks
 for first is a transport switch that says nothing about the work, so the proxy
 follows it one step and reports the command that arrives behind it on the same
 connection:
 
-    msg=adb peer=127.0.0.1:49064 service=host:tport:any command="shell:getprop ro.product.model" status=OKAY
+    14:03:02  adb  peer=127.0.0.1:49064 service=host:tport:any command="shell:getprop ro.product.model" status=OKAY
 
 Each fastboot command, with the bootloader's verdict, how long it took, and how
 much data crossed:
 
-    msg=fastboot cmd=getvar:product result=OKAY took=3ms said=redfin
-    msg=fastboot cmd=flash:boot_a   result=FAIL took=1.2s said="device is locked"
+    14:08:01  fastboot  cmd=getvar:product result=OKAY took=3ms said=redfin
+    14:08:09  fastboot  cmd=flash:boot_a result=FAIL took=1.2s said="device is locked"
 
-And the refusals and shutdowns, at WARN.
+And the refusals and shutdowns, as warnings. What ssh itself prints is relayed
+with an `ssh:` prefix.
 
 Reading a command out of a spliced connection never holds a byte back: the
 proxy inspects the leading bytes of a stream it is already copying, and copies
 them whether or not it made sense of them.
 
-`-v` adds the bootloader's INFO chatter and the adb bookkeeping -- the
-`host:version` that goes out before every single command -- which is filtered
-out by default for being noise rather than news.
+`-v` adds the bootloader's INFO chatter, the adb bookkeeping -- the
+`host:version` that goes out before every single command -- and the ssh session
+radb uses to inspect a taken port, all filtered out by default for being noise
+rather than news.
 
 ## When it stops
 
-`radb serve` and `radb link` exit on their own after `-idle` (20 minutes by
-default) of being no use, which is either of:
+`radb ssh` stops when you log out, and has no idle timeout unless `-idle` gives
+it one. `radb serve` and `radb link` exit on their own after `-idle` (20 minutes
+by default) of being no use, which is either of:
 
 - nothing connected, and nothing since,
 - or no device attached in either mode, for that whole span.
@@ -258,6 +367,18 @@ Pixel 10 Pro through the proxy with `adb` 1.0.41: `shell`, `push` and a failing
 reported present at startup, `adb connect radb-shutdown` printed its answer and
 exited 0 with radb gone a moment later, and both idle paths -- no client, and no
 device -- brought it down on their own and said which one had.
+
+Stopping a remote adb server was checked against a throwaway sshd left at its
+stock forwarding defaults, with stand-in adb servers on both ends
+(`go test ./cmd/radb`, which skips if there is no `sshd` to run): a server
+squatting on the remote port is identified, stopped, and replaced by the link;
+`-takeover=false`, another radb's proxy, and a listener that is not adb are each
+left running and reported. `radb ssh` was checked the same way: the remote shell
+sees both variables, the port answers for as long as the shell is open and is
+gone when it exits, the shell's exit status comes back, and the log stays out of
+the terminal while the shell has it. It was also run once under a
+pseudo-terminal into a fish login shell. None of this has yet been run against
+a real `adb` or `fastboot` binary, or a real device.
 
 ## Prior art
 

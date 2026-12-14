@@ -27,18 +27,23 @@ import (
 	"github.com/306bobby-android/radb/internal/remote"
 )
 
-const usage = `radb lends a USB-attached Android device to a remote machine.
+const usage = `radb lends a USB-attached Android device to a remote machine, so that stock
+adb and fastboot running there drive it as if it were plugged in.
 
 Run on the machine with the device plugged in:
-  radb link USER@HOST        bring it all up: bridge, adb proxy and ssh tunnel
+  radb ssh USER@HOST         log in to HOST with the device lent to that session
+  radb link USER@HOST        lend the device without a shell, until stopped
   radb serve                 only the local half, for tunnelling some other way
-  radb devices               list bootloaders visible on USB
-  radb doctor                check both halves of the setup
+  radb devices               list the devices visible here, in either mode
+  radb doctor                check each part of the setup and say what is wrong
 
 Run anywhere:
   radb remote-env            print the shell setup for the remote machine
 
-Use "radb COMMAND -h" for the flags of a command.
+The everyday way in is radb ssh me@build-box, in place of ssh: adb and fastboot
+in that shell drive the device here, and logging out takes the link down.
+radb link is the same link with no shell attached, for an agent or a build to
+use. Use "radb COMMAND -h" for the flags of a command.
 `
 
 func main() {
@@ -54,6 +59,8 @@ func main() {
 
 	var err error
 	switch os.Args[1] {
+	case "ssh":
+		err = sshSession(ctx, os.Args[2:], os.Stdin, os.Stdout, os.Stderr)
 	case "link":
 		err = link(ctx, os.Args[2:], log)
 	case "serve":
@@ -71,18 +78,15 @@ func main() {
 		fmt.Fprintf(os.Stderr, "radb: unknown command %q\n\n%s", os.Args[1], usage)
 		os.Exit(2)
 	}
+	var code exitCode
+	if errors.As(err, &code) {
+		// The session already said whatever there was to say.
+		os.Exit(int(code))
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "radb: %v\n", err)
 		os.Exit(1)
 	}
-}
-
-func newLogger(verbose bool) *slog.Logger {
-	level := slog.LevelInfo
-	if verbose {
-		level = slog.LevelDebug
-	}
-	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 }
 
 // localOpts configures the half of radb that runs on the machine holding the
@@ -125,21 +129,25 @@ func bindLocalFlags(fs *flag.FlagSet, o *localOpts) {
 //
 // stop is how anything here asks the whole of radb to come down: an idle
 // timeout, or a remote client that asked.
-func startLocal(ctx context.Context, o localOpts, log *slog.Logger, stop func(string)) (<-chan error, error) {
+func startLocal(ctx context.Context, o localOpts, log *slog.Logger, stop func(string)) (*localHalf, error) {
 	if o.startADB {
 		// adb listens on 127.0.0.1:5037 by default, which is what the proxy
 		// forwards to, so there is nothing to configure -- just make sure it is
 		// up before a remote client comes looking.
+		if _, err := exec.LookPath("adb"); err != nil {
+			return nil, errors.New("adb is not on PATH here. Install Android platform-tools on this machine, " +
+				"or pass -adb=false if an adb server is already running and radb should not start one")
+		}
+		log.Info("making sure the local adb server is running", "addr", o.upstream)
 		if out, err := exec.Command("adb", "start-server").CombinedOutput(); err != nil {
-			log.Warn("could not start the adb server", "err", err, "output", strings.TrimSpace(string(out)))
-		} else {
-			log.Info("adb server ready", "addr", o.upstream)
+			log.Warn("adb start-server failed; carrying on in case a server is up anyway",
+				"err", err, "output", strings.TrimSpace(string(out)))
 		}
 	}
 
 	fbLn, err := net.Listen("tcp", o.fastbootAddr)
 	if err != nil {
-		return nil, fmt.Errorf("listen on %s: %w", o.fastbootAddr, err)
+		return nil, listenError("fastboot bridge", "-addr", o.fastbootAddr, err)
 	}
 
 	b := &fastboot.Bridge{Serial: o.serial, Timeout: o.timeout, Log: log}
@@ -171,7 +179,7 @@ func startLocal(ctx context.Context, o localOpts, log *slog.Logger, stop func(st
 		pLn, err := net.Listen("tcp", o.proxyAddr)
 		if err != nil {
 			fbLn.Close()
-			return nil, fmt.Errorf("listen on %s: %w", o.proxyAddr, err)
+			return nil, listenError("adb proxy", "-adb-proxy", o.proxyAddr, err)
 		}
 		log.Info("adb proxy listening", "addr", pLn.Addr().String(), "upstream", o.upstream)
 		go func() { errs <- p.Serve(ctx, pLn) }()
@@ -194,7 +202,41 @@ func startLocal(ctx context.Context, o localOpts, log *slog.Logger, stop func(st
 	}
 	go w.Run(ctx)
 
-	return errs, nil
+	// Both device lists arrive on their own moments after starting. If they
+	// come back empty, say so once: radb waiting silently for a phone looks
+	// the same as radb working.
+	go func() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(3 * time.Second):
+		}
+		if len(w.Devices()) == 0 {
+			log.Warn("no device is visible yet, in Android or in the bootloader; waiting for one. " +
+				"Check the cable and that USB debugging is switched on")
+		}
+	}()
+
+	return &localHalf{errs: errs, devices: w.Devices}, nil
+}
+
+// localHalf is the running bridge and proxy, as their caller sees them.
+type localHalf struct {
+	// errs carries the first failure from either component.
+	errs <-chan error
+	// devices lists what is attached right now, in either mode.
+	devices func() []string
+}
+
+// listenError explains a port that could not be bound, which nearly always
+// means a second radb.
+func listenError(what, flagName, addr string, err error) error {
+	if errors.Is(err, syscall.EADDRINUSE) {
+		return fmt.Errorf("the %s cannot listen on %s: the port is in use, most likely by another radb "+
+			"already running here (radb doctor will say). Stop that one, or move this one with %s",
+			what, addr, flagName)
+	}
+	return fmt.Errorf("the %s cannot listen on %s: %w", what, addr, err)
 }
 
 // serve runs only the local half. Use it when something other than radb -- a
@@ -212,93 +254,19 @@ func serve(ctx context.Context, args []string, log *slog.Logger) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	errs, err := startLocal(ctx, o, log, stopper(log, cancel))
+	local, err := startLocal(ctx, o, log, stopper(log, cancel))
 	if err != nil {
 		return err
 	}
+	errs := local.errs
+	log.Info("serving; nothing carries these ports to another machine until you tunnel them " +
+		"(radb link USER@HOST -serve=false does it over ssh)")
 	select {
 	case <-ctx.Done():
 		return nil
 	case err := <-errs:
 		return err
 	}
-}
-
-// link is the whole thing in one command: the local half plus the ssh reverse
-// tunnel that carries it to the remote machine.
-func link(ctx context.Context, args []string, log *slog.Logger) error {
-	fs := flag.NewFlagSet("link", flag.ExitOnError)
-	var o localOpts
-	bindLocalFlags(fs, &o)
-	adbPort := fs.Int("adb-port", remote.DefaultADBPort, "port the remote side should use for adb")
-	fbPort := fs.Int("fastboot-port", remote.DefaultFastbootPort, "port the remote side should use for fastboot")
-	withServe := fs.Bool("serve", true, "also run the bridge and proxy here; -serve=false if they already run")
-	verbose := fs.Bool("v", false, "also log bootloader progress lines and adb bookkeeping")
-	fs.Parse(args)
-	if *verbose {
-		log = newLogger(true)
-	}
-
-	rest := fs.Args()
-	if len(rest) == 0 {
-		return errors.New("link needs an ssh destination, e.g. radb link me@build-box")
-	}
-
-	// The remote keeps the ports its tools expect; locally they land on
-	// whatever this process is actually listening on.
-	adbLocal, err := portOf(o.proxyAddr)
-	if err != nil {
-		// With the proxy off, the tunnel has to reach the adb server itself.
-		if adbLocal, err = portOf(o.upstream); err != nil {
-			return fmt.Errorf("cannot tell which local port carries adb: %w", err)
-		}
-	}
-	fbLocal, err := portOf(o.fastbootAddr)
-	if err != nil {
-		return fmt.Errorf("cannot tell which local port carries fastboot: %w", err)
-	}
-
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	errs := make(chan error, 2)
-	if *withServe {
-		local, err := startLocal(ctx, o, log, stopper(log, cancel))
-		if err != nil {
-			return err
-		}
-		go func() { errs <- <-local }()
-	}
-
-	t := &remote.Tunnel{
-		Target: rest[0],
-		Forwards: []remote.Forward{
-			{Remote: *adbPort, Local: adbLocal},
-			{Remote: *fbPort, Local: fbLocal},
-		},
-		Args: rest[1:], // anything further goes straight to ssh
-		Log:  log,
-	}
-	tunnel := make(chan error, 1)
-	go func() { tunnel <- t.Run(ctx) }()
-
-	select {
-	case err := <-errs:
-		return err
-	case err := <-tunnel:
-		return err
-	case <-ctx.Done():
-	}
-
-	// Shutting down: give ssh time to go away first. Exiting ahead of it
-	// orphans it still holding the forwards, and the next link cannot bind
-	// them until the server notices and lets go.
-	select {
-	case <-tunnel:
-	case <-time.After(5 * time.Second):
-		log.Warn("ssh has not exited; a forward may linger on the remote briefly")
-	}
-	return nil
 }
 
 // stopper turns a request to stop -- an idle timeout, a remote client -- into
@@ -323,17 +291,41 @@ func portOf(addr string) (int, error) {
 	return strconv.Atoi(p)
 }
 
+// devices lists what is attached here in either mode, which is two questions:
+// adb's server knows the devices running Android, and only USB knows the ones
+// sitting in a bootloader.
 func devices() error {
+	addr := fmt.Sprintf("127.0.0.1:%d", remote.DefaultADBPort)
+	fmt.Println("In Android (adb):")
+	if conn, err := net.DialTimeout("tcp", addr, 2*time.Second); err != nil {
+		fmt.Printf("  no adb server is running on %s to ask; adb start-server brings one up\n", addr)
+	} else {
+		ok, body, err := adbproxy.Ask(conn, "host:devices-l")
+		conn.Close()
+		switch lines := strings.Fields(body); {
+		case err != nil:
+			fmt.Printf("  the adb server on %s did not answer: %v\n", addr, err)
+		case !ok:
+			fmt.Printf("  the adb server on %s refused: %s\n", addr, body)
+		case len(lines) == 0:
+			fmt.Println("  none")
+		default:
+			for _, l := range strings.Split(strings.TrimSpace(body), "\n") {
+				fmt.Printf("  %s\n", l)
+			}
+		}
+	}
+
+	fmt.Println("In the bootloader (fastboot):")
 	list, err := fastboot.List()
 	if err != nil {
-		return err
+		return fmt.Errorf("could not enumerate USB: %w", err)
 	}
 	if len(list) == 0 {
-		fmt.Println("no devices in fastboot mode")
-		return nil
+		fmt.Println("  none")
 	}
 	for _, d := range list {
-		fmt.Printf("%-24s usb:%s\n", d.Serial, d.Path)
+		fmt.Printf("  %-24s usb:%s\n", d.Serial, d.Path)
 	}
 	return nil
 }
@@ -349,10 +341,13 @@ func remoteEnv(args []string) error {
 # adb's client speaks to a server over TCP, so this is all adb needs.
 export ADB_SERVER_SOCKET=tcp:127.0.0.1:%d
 
-# fastboot has no such variable; it takes the device on the command line.
-# Either pass it yourself:
+# fastboot reads its device from the environment too, so this is all it needs.
+export FASTBOOT_DEVICE=tcp:127.0.0.1:%d
+
+# A fastboot too old to know FASTBOOT_DEVICE takes the device on the command
+# line instead. Either pass it yourself:
 #     fastboot -s "$RADB_FASTBOOT" getvar product
-# or copy radb/shim/rfastboot onto your PATH and use that instead:
+# or copy radb/shim/rfastboot onto your PATH and use that:
 #     rfastboot getvar product
 export RADB_FASTBOOT=tcp:127.0.0.1:%d
 
@@ -360,6 +355,6 @@ export RADB_FASTBOOT=tcp:127.0.0.1:%d
 # bridges with it. It is an ordinary adb command; radb answers it instead of
 # the adb server.
 #     adb connect %s
-`, *adbPort, *fbPort, adbproxy.ShutdownHost)
+`, *adbPort, *fbPort, *fbPort, adbproxy.ShutdownHost)
 	return nil
 }
