@@ -191,7 +191,7 @@ func runLink(t *testing.T, extra ...string) *linkRun {
 
 	r := &linkRun{remoteADB: freePort(t), log: &syncBuffer{}, done: make(chan error, 2)}
 	args := []string{
-		"-adb=false", "-idle=0",
+		"-adb=false", "-idle=0", "-fastboot-list=false",
 		"-addr", fmt.Sprintf("127.0.0.1:%d", freePort(t)),
 		"-adb-proxy", fmt.Sprintf("127.0.0.1:%d", freePort(t)),
 		"-adb-upstream", fmt.Sprintf("127.0.0.1:%d", upstream),
@@ -390,7 +390,7 @@ func TestSSHSessionLendsTheDeviceForAsLongAsItLasts(t *testing.T) {
 
 	logPath := filepath.Join(t.TempDir(), "radb.log")
 	args := []string{
-		"-adb=false", "-log", logPath, "-v",
+		"-adb=false", "-fastboot-list=false", "-log", logPath, "-v",
 		"-addr", fmt.Sprintf("127.0.0.1:%d", freePort(t)),
 		"-adb-proxy", fmt.Sprintf("127.0.0.1:%d", freePort(t)),
 		"-adb-upstream", fmt.Sprintf("127.0.0.1:%d", upstream),
@@ -474,5 +474,66 @@ func TestSSHSessionLendsTheDeviceForAsLongAsItLasts(t *testing.T) {
 	}
 	if testing.Verbose() {
 		t.Logf("terminal:\n%s\nlog file:\n%s", stderr.String(), logged)
+	}
+}
+
+// The entry is what makes `fastboot devices` on the remote machine show the
+// bridge, and it has to go again when the link does -- but not while another
+// link to the same port is still up.
+func TestFastbootListingComesAndGoesWithTheLink(t *testing.T) {
+	home := t.TempDir()
+	file := filepath.Join(home, ".fastboot", "devices")
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("tcp:192.0.2.1:5554\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const entry = "tcp:127.0.0.1:5554\n"
+
+	hold := func() (stop func()) {
+		cmd := exec.Command("sh", "-c", fastbootListing(5554))
+		cmd.Env = append(os.Environ(), "HOME="+home)
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return func() {
+			stdin.Close()
+			if err := cmd.Wait(); err != nil {
+				t.Errorf("listing script: %v", err)
+			}
+		}
+	}
+	listed := func() string {
+		b, _ := os.ReadFile(file)
+		return string(b)
+	}
+	waitFor := func(want string) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); listed() != want; time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("devices file is %q; want %q", listed(), want)
+			}
+		}
+	}
+
+	first := hold()
+	waitFor("tcp:192.0.2.1:5554\n" + entry)
+	second := hold()
+	time.Sleep(200 * time.Millisecond)
+	first()
+	if got := listed(); got != "tcp:192.0.2.1:5554\n"+entry {
+		t.Fatalf("entry went while a second link held it: %q", got)
+	}
+	second()
+	if got := listed(); got != "tcp:192.0.2.1:5554\n" {
+		t.Fatalf("after the last link: %q", got)
+	}
+	if left, _ := filepath.Glob(filepath.Join(home, ".fastboot", ".radb-*")); len(left) != 0 {
+		t.Errorf("markers left behind: %v", left)
 	}
 }

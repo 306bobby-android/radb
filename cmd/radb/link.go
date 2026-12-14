@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -31,6 +32,7 @@ func link(ctx context.Context, args []string, log *slog.Logger) error {
 	withServe := fs.Bool("serve", true, "also run the bridge and proxy here; -serve=false if they already run")
 	takeover := fs.Bool("takeover", true,
 		"stop an adb server already running on the remote machine when it holds the adb port")
+	list := fs.Bool("fastboot-list", true, fastbootListUsage)
 	verbose := fs.Bool("v", false, "also log bootloader progress lines, adb bookkeeping and ssh probing")
 	fs.Parse(args)
 	if *verbose {
@@ -62,6 +64,15 @@ func link(ctx context.Context, args []string, log *slog.Logger) error {
 	}
 
 	t := newTunnel(log, target, rest[1:], *adbPort, adbLocal, *fbPort, fbLocal, *takeover)
+	if *list {
+		dir, err := os.MkdirTemp("", "radb-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(dir)
+		t.ControlPath = filepath.Join(dir, "mux")
+		t.WhileUp, t.WhileUpFor = fastbootListing(*fbPort), "fastboot devices"
+	}
 	t.Up = func(first bool) {
 		if !first {
 			log.Info("link re-established", "to", target)
@@ -137,6 +148,30 @@ func newTunnel(log *slog.Logger, target string, sshArgs []string,
 		Log:      log,
 		Check:    checkLink,
 	}
+}
+
+const fastbootListUsage = "list the device in \"fastboot devices\" on the remote machine, " +
+	"by an entry in its ~/.fastboot/devices for as long as the link is up"
+
+// fastbootListing is the script, for Tunnel.WhileUp, that makes the bridge show
+// up in `fastboot devices` on the remote machine.
+//
+// fastboot lists USB devices plus the addresses in ~/.fastboot/devices, which
+// is where `fastboot connect` records them. FASTBOOT_DEVICE is not consulted
+// for the list, so without an entry there the device takes commands but is
+// never shown.
+//
+// Each link leaves a marker named for its pid, and the entry goes only when
+// the last live one does: a link that has reconnected must not have the entry
+// pulled from under it when the remote end finally notices the old one died.
+func fastbootListing(port int) string {
+	return fmt.Sprintf(`d=$HOME/.fastboot; f=$d/devices; a=tcp:127.0.0.1:%[1]d; m=$d/.radb-%[1]d; `+
+		`mkdir -p "$d" && : > "$m.$$" || exit 1; `+
+		`grep -qxF "$a" "$f" 2>/dev/null || echo "$a" >> "$f" || exit 1; `+
+		`cat > /dev/null; `+
+		`rm -f "$m.$$"; `+
+		`for x in "$m".*; do [ -e "$x" ] || continue; kill -0 "${x##*.}" 2>/dev/null && exit 0; rm -f "$x"; done; `+
+		`grep -vxF "$a" "$f" > "$f.radb"; cat "$f.radb" > "$f"; rm -f "$f.radb"`, port)
 }
 
 // banner tells the operator what to type on the other machine, at the one

@@ -76,6 +76,57 @@ type Tunnel struct {
 	// Up is called once the link is established; first is true the first time
 	// and false for every reconnection after it.
 	Up func(first bool)
+
+	// WhileUp is an sh script run on the remote machine each time the link
+	// comes up. Its stdin reaches end of file when the link goes, however it
+	// goes, so a script that ends with "cat >/dev/null" and then tidies up
+	// undoes its own work even if radb is killed. It rides the tunnel's
+	// connection and so needs ControlPath. It must hold no single quote.
+	WhileUp string
+	// WhileUpFor says what the script is for, should it fail.
+	WhileUpFor string
+}
+
+// attend runs WhileUp for as long as master, the tunnel's ssh, lasts.
+func (t *Tunnel) attend(ctx context.Context, master *proc) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-master.done:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	args := []string{"-o", "ControlMaster=no", "-o", "ControlPath=" + t.ControlPath}
+	args = append(args, t.Args...)
+	// The account's login shell runs this, so it is kept to what bash, zsh,
+	// fish and csh all read the same way.
+	args = append(args, "-T", t.Target, "exec sh -c '"+t.WhileUp+"'")
+	cmd := exec.CommandContext(ctx, "ssh", args...)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Log.Warn("could not start the remote helper", "for", t.WhileUpFor, "err", err)
+		return
+	}
+	defer w.Close()
+	var out strings.Builder
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = r, &out, &out
+	err = cmd.Start()
+	r.Close()
+	if err == nil {
+		err = cmd.Wait()
+	}
+	// The script is meant to outlast everything but the link. If the link is
+	// on its way down, give that a moment to show before calling this a fault.
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(time.Second):
+	}
+	t.Log.Warn("a helper on the remote machine stopped early; the link itself is unaffected",
+		"for", t.WhileUpFor, "err", err, "said", strings.TrimSpace(out.String()))
 }
 
 // A Probe reaches one port on the remote machine's loopback, through ssh.
@@ -317,6 +368,9 @@ func (t *Tunnel) session(ctx context.Context, first bool) outcome {
 			}
 		}
 		up.Store(true)
+		if t.WhileUp != "" && t.ControlPath != "" {
+			go t.attend(ctx, p)
+		}
 		if t.Up != nil {
 			t.Up(first)
 		}

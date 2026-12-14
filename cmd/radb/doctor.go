@@ -1,8 +1,10 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os/exec"
 	"strings"
@@ -149,10 +151,15 @@ func checkBridge(port int) {
 	}
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(2 * time.Second))
-	ver, err := fastboot.Handshake(conn)
-	if err != nil {
-		bad("something is listening on %s but it is not the bridge: %v", addr, err)
+	// The bridge hangs up without a word when it has no bootloader to offer,
+	// so silence followed by a close is one of its two answers.
+	var hello [4]byte
+	if _, err := io.ReadFull(conn, hello[:]); errors.Is(err, io.EOF) {
+		ok("something on %s hangs up at once, as the bridge does with no device in fastboot mode", addr)
+		return
+	} else if err != nil || hello[0] != 'F' || hello[1] != 'B' {
+		bad("something is listening on %s but it is not the bridge: sent %q, %v", addr, hello[:], err)
 		return
 	}
-	ok("fastboot bridge on %s speaking protocol v%d", addr, ver)
+	ok("fastboot bridge on %s speaking protocol v%s, with a device behind it", addr, hello[2:])
 }

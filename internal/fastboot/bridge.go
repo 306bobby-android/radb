@@ -26,6 +26,51 @@ type Bridge struct {
 	usb sync.Mutex
 
 	act activity.Tracker
+
+	// list defaults to List; tests replace it with a scripted USB bus.
+	list func() ([]Info, error)
+
+	waitMu   sync.Mutex
+	lastWait time.Time
+}
+
+// attached reports whether there is a bootloader this bridge could serve.
+func (b *Bridge) attached() bool {
+	// A session holding the interface is proof enough, and enumerating USB
+	// underneath it is worth nobody's trouble.
+	if b.InUse() {
+		return true
+	}
+	enumerate := b.list
+	if enumerate == nil {
+		enumerate = List
+	}
+	list, err := enumerate()
+	if err != nil {
+		// Let Open fail and say why, on the wire.
+		return true
+	}
+	for _, d := range list {
+		if b.Serial == "" || d.Serial == b.Serial {
+			return true
+		}
+	}
+	return false
+}
+
+// turnAway notes a client refused for want of a bootloader. A fastboot that is
+// waiting for the device asks again every second, so only the first of a run
+// is news.
+func (b *Bridge) turnAway(log *slog.Logger) {
+	b.waitMu.Lock()
+	first := time.Since(b.lastWait) > 5*time.Second
+	b.lastWait = time.Now()
+	b.waitMu.Unlock()
+	if first {
+		log.Info("a fastboot client is asking, but no device is in fastboot mode here; it has been told to wait")
+	} else {
+		log.Debug("fastboot client turned away: no bootloader")
+	}
 }
 
 // Busy reports whether a fastboot client is connected right now.
@@ -58,6 +103,15 @@ func (b *Bridge) handle(ctx context.Context, conn net.Conn) {
 	idle := b.act.Begin()
 	defer idle()
 	log := b.Log.With("peer", conn.RemoteAddr().String())
+
+	// With no bootloader, hang up before the handshake. That is how a TCP
+	// bootloader that is not there looks to fastboot, so it does what it does
+	// on USB: "devices" lists the address as offline, and a command waits,
+	// trying again every second, until the device turns up.
+	if !b.attached() {
+		b.turnAway(log)
+		return
+	}
 	log.Info("fastboot client connected")
 	defer log.Info("fastboot client disconnected")
 
@@ -72,7 +126,12 @@ func (b *Bridge) handle(ctx context.Context, conn net.Conn) {
 		return
 	}
 
-	b.usb.Lock()
+	if !b.usb.TryLock() {
+		// Otherwise this client just hangs, with nothing at either end to say
+		// what it is hanging on.
+		log.Info("fastboot client is waiting: another one has the device")
+		b.usb.Lock()
+	}
 	defer b.usb.Unlock()
 
 	dev, err := Open(b.Serial)

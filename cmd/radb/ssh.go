@@ -82,6 +82,7 @@ func sshSession(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	fbPort := fs.Int("fastboot-port", remote.DefaultFastbootPort, "port the remote side should use for fastboot")
 	takeover := fs.Bool("takeover", true,
 		"stop an adb server already running on the remote machine when it holds the adb port")
+	list := fs.Bool("fastboot-list", true, fastbootListUsage)
 	logPath := fs.String("log", "", "file for radb's log during the session (default: under the user cache directory)")
 	verbose := fs.Bool("v", false, "also log bootloader progress lines, adb bookkeeping and ssh probing")
 	fs.Parse(args)
@@ -140,6 +141,9 @@ func sshSession(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	t := newTunnel(log, target, sshArgs, *adbPort, adbLocal, *fbPort, fbLocal, *takeover)
 	// The shell rides the tunnel's connection, so there is one login, not two.
 	t.ControlPath = mux
+	if *list {
+		t.WhileUp, t.WhileUpFor = fastbootListing(*fbPort), "fastboot devices"
+	}
 	up := make(chan struct{})
 	t.Up = func(first bool) {
 		if first {

@@ -56,7 +56,10 @@ You land in your usual login shell on build-box, and in that shell `adb` and
     adb push ./build/app.apk /data/local/tmp/
     fastboot flash boot boot.img
 
-Nothing is installed or changed on build-box. Log out and the link is gone.
+Nothing is installed on build-box. The one thing changed there is a line in
+`~/.fastboot/devices`, so that `fastboot devices` shows the device; it is taken
+out again when the link goes (see "Being listed by `fastboot devices`"). Log out
+and the link is gone.
 
 What it does, in order: starts the adb server here if it is not up, then the
 adb proxy and the fastboot bridge; opens the ssh tunnel, stopping a stale adb
@@ -145,6 +148,25 @@ device with `ADB_SERVER_SOCKET=tcp:127.0.0.1:5039`.
 The fastboot port is never fought over. If 5554 is taken -- it is also the
 Android emulator's console port -- radb says so and `-fastboot-port` moves it.
 
+### Being listed by `fastboot devices`
+
+`FASTBOOT_DEVICE` tells fastboot which device to drive, but `fastboot devices`
+never consults it: the list is whatever is on USB, plus the addresses
+`fastboot connect` has recorded in `~/.fastboot/devices`. So a lent device took
+commands and still was not listed, which reads as a device that is not there.
+
+`radb ssh` and `radb link` therefore add the bridge's address to that file on
+the remote machine while the link is up:
+
+    $ fastboot devices
+    tcp:127.0.0.1:5554	 fastboot
+
+It says `offline` instead while the device is not in fastboot mode -- booted
+into Android, or between the two. The entry is held by a small `sh` script on
+the remote end that removes it when its ssh connection closes, so it goes with
+the link however the link ends, radb being killed included. `-fastboot-list=false`
+leaves the file alone; commands work either way.
+
 `radb serve` runs just the local half, for when something else -- a VPN, a
 systemd unit, your own ssh -- carries the ports. `radb link -serve=false` is the
 other side of that, when the local half is already running.
@@ -220,10 +242,19 @@ connection:
     14:03:02  adb  peer=127.0.0.1:49064 service=host:tport:any command="shell:getprop ro.product.model" status=OKAY
 
 Each fastboot command, with the bootloader's verdict, how long it took, and how
-much data crossed:
+much data crossed. A transfer of 16 MiB or more is announced as it starts, since
+its verdict can be minutes off:
 
     14:08:01  fastboot  cmd=getvar:product result=OKAY took=3ms said=redfin
     14:08:09  fastboot  cmd=flash:boot_a result=FAIL took=1.2s said="device is locked"
+    14:08:15  fastboot data  cmd=download:0ffff034 bytes=268431412
+
+A client that has to queue for the device, or that asks while nothing is in
+fastboot mode, gets a line too, so a `fastboot` hanging on the far side is never
+hanging on nothing:
+
+    14:09:02  fastboot client is waiting: another one has the device  peer=127.0.0.1:36222
+    14:11:40  a fastboot client is asking, but no device is in fastboot mode here; it has been told to wait
 
 And the refusals and shutdowns, as warnings. What ssh itself prints is relayed
 with an `ssh:` prefix.
@@ -295,14 +326,30 @@ and answers with a message the client prints verbatim:
 The proxy never rewrites the version itself. That number is a compatibility
 contract, and lying about it would trade a loud failure for a quiet one.
 
-**`fastboot reboot bootloader` and `reboot fastboot` report failure even when
-they work.** After the reboot the client waits for the device to come back, and
-over TCP it has no way to watch USB re-enumerate. The reboot itself succeeds;
-just re-run the next command once the device is up. This is a limitation of
-fastboot's TCP transport, not of the bridge.
+**The bootloader and fastbootd are the same thing to the bridge.** Both expose
+the same USB interface, and whichever is attached is what a client gets;
+`fastboot getvar is-userspace` says which.
+
+**While no device is in fastboot mode, fastboot waits.** The bridge hangs up on
+a client before the handshake when it has nothing to offer, which is how a
+network bootloader that is not there looks. Stock fastboot then prints
+
+    error: No initialization message received (...). Target may not support TCP fastboot
+    < waiting for tcp:127.0.0.1:5554>
+
+and tries again every second until the device appears, as it would on USB. The
+first line is noise; the second is the truth. This is also what carries
+`fastboot reboot fastboot` and `reboot bootloader` across the gap while the
+device re-enumerates.
+
+**A device that stops taking data is given up on after 30 seconds.** A write to
+the device that makes no progress for that long ends the session with a warning
+saying so, rather than holding the device -- and every client queued behind it --
+for the whole of `-timeout`. A device in that state has usually lost its place in
+a download and needs rebooting.
 
 **One client at a time.** A USB interface can only be claimed once. A second
-`fastboot` waits for the first to disconnect.
+`fastboot` waits for the first to disconnect, and the log says that it is.
 
 **USB permissions.** Access to the device node usually comes from the ACL
 `systemd-logind` grants the active login session, which is why this works
@@ -379,6 +426,16 @@ gone when it exits, the shell's exit status comes back, and the log stays out of
 the terminal while the shell has it. It was also run once under a
 pseudo-terminal into a fish login shell. None of this has yet been run against
 a real `adb` or `fastboot` binary, or a real device.
+
+Not yet run against a device: download payloads now reach the device in whole
+1 MiB writes however the network delivers them. Before, a payload that arrived in
+uneven pieces was written in uneven pieces, each ending in a short USB packet. A
+256 MiB sparse chunk sent that way to a userspace fastbootd (MT6878) stopped
+after a few MiB and held the bridge for ten minutes; a short packet ending the
+transfer early on fastbootd's side is the explanation that fits, but it is an
+inference until a flash over a real tunnel confirms it. The pre-handshake
+refusal and the `~/.fastboot/devices` entry were checked with stock `fastboot`
+34.0.4 and 37.0.0 against the bridge with no device, and by `go test`.
 
 ## Prior art
 
