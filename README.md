@@ -30,13 +30,15 @@ against ports that ssh puts on its loopback.
 On the device host:
 
 - `radb`, built with Go and libusb: `go build -o ~/.local/bin/radb ./cmd/radb`
-- `adb`, whose server radb proxies
+- `adb` or `adbgo`, whose server radb proxies
 - the device, and a login session (see the note on USB permissions below)
 
 On the remote server:
 
-- `adb` and `fastboot` from platform-tools
-- `adb version` must report the same number as it does on the device host
+- `adb` and `fastboot` from platform-tools, or `adbgo` and `fastbootgo` from
+  [platform-tools-go](https://github.com/306-labs/platform-tools-go)
+- a stock `adb` must report the same version as the server on the device host
+  (`adbgo` as the client makes no such check)
 - optionally `shim/rfastboot`, a single shell script, for a `fastboot` too old
   to read `FASTBOOT_DEVICE`
 
@@ -193,6 +195,38 @@ permit.
 `radb doctor` checks each moving part and prints the remote-side setup, and
 `radb devices` lists what is attached in either mode.
 
+### adbgo and fastbootgo
+
+[platform-tools-go](https://github.com/306-labs/platform-tools-go) is a second
+implementation of both tools, and radb works with it on either end, mixed
+freely with the stock ones.
+
+On the device host, radb starts whichever adb server it finds: `adb` if it is
+installed, otherwise `adbgo`, or the one named with `-adb-bin adbgo`. The two
+servers both want port 5037 and the USB device, so only one can be running;
+radb leaves a server that is already up alone, whichever kind it is. An adbgo
+server reports protocol version 41, the same as current stock adb, so a stock
+client on the remote machine accepts it.
+
+On the remote machine, `adbgo` does not read `ADB_SERVER_SOCKET`; it takes the
+port from `ANDROID_ADB_SERVER_PORT`, which `radb ssh` sets alongside and
+`radb remote-env` prints. With the default port 5037 it needs nothing.
+`fastbootgo` reads `FASTBOOT_DEVICE` as stock fastboot does, and lists the
+bridge in `fastbootgo devices`. Everything else is the same with `go` on the
+end:
+
+    adbgo shell getprop ro.product.model
+    fastbootgo flash boot boot.img
+    adbgo connect radb-shutdown
+
+An adbgo server squatting on the remote port is stopped just as a stock one is.
+
+One difference to know about: with no device in fastboot mode, stock `fastboot`
+waits for it and `fastbootgo` gives up at once with a handshake error. So after
+`reboot bootloader`, a `fastbootgo` command issued before the device is back
+fails rather than waiting; `fastbootgo devices` showing it as other than
+`offline` is the cue to go on.
+
 ### rfastboot
 
 Current `fastboot` reads its device from `FASTBOOT_DEVICE`, which is what radb
@@ -320,8 +354,13 @@ and answers with a message the client prints verbatim:
 
     adb server version (40) doesn't match this client (41); killing...
     error: radb refused to kill this adb server: it is shared over a tunnel and
-    other sessions depend on it. Your adb disagrees with its version (this server
-    reports 40), so install platform-tools whose adb matches and retry.
+    other sessions depend on it. If your adb just complained of a version
+    mismatch, it disagrees with this server (which reports 40): install
+    platform-tools whose adb matches and retry. If you meant to end the link,
+    use: adb connect radb-shutdown
+
+The same answer meets an `adb kill-server` or `adbgo server stop` typed on the
+remote machine, which is why it says how to end the link properly.
 
 The proxy never rewrites the version itself. That number is a compatibility
 contract, and lying about it would trade a loud failure for a quiet one.
@@ -436,6 +475,18 @@ transfer early on fastbootd's side is the explanation that fits, but it is an
 inference until a flash over a real tunnel confirms it. The pre-handshake
 refusal and the `~/.fastboot/devices` entry were checked with stock `fastboot`
 34.0.4 and 37.0.0 against the bridge with no device, and by `go test`.
+
+With platform-tools-go (`adbgo` and `fastbootgo` built from 64731a4), using its
+real binaries rather than stand-ins: an `adbgo` client through the proxy to an
+`adbgo` server and platform-tools-go's fake device -- `devices`, `shell` with
+exit status, a 3 MB `push` byte-identical, `pull`, `ls` -- then the same client
+over a real link, where an `adbgo` server holding the remote port was stopped,
+`server stop` was refused, and `connect radb-shutdown` ended it; radb starting
+the `adbgo` server itself; and `fastbootgo` through the bridge to a scripted
+bootloader for `getvar`, `devices` and a 3 MiB `flash`, byte-identical. The
+last two parts are `go test` cases that skip when the tools are not installed.
+Not run: any of it against a real device, or stock `adb` as the client of an
+`adbgo` server.
 
 ## Prior art
 

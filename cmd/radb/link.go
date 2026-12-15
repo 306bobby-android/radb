@@ -180,6 +180,7 @@ func banner(host string, adbPort, fbPort int, o localOpts) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "\nThe device attached here can now be driven from %s:\n\n", host)
 	fmt.Fprintf(&b, "    export ADB_SERVER_SOCKET=tcp:127.0.0.1:%d\n", adbPort)
+	fmt.Fprintf(&b, "    export ANDROID_ADB_SERVER_PORT=%d     # the same, for adbgo\n", adbPort)
 	fmt.Fprintf(&b, "    export FASTBOOT_DEVICE=tcp:127.0.0.1:%d\n", fbPort)
 	fmt.Fprintf(&b, "    adb devices\n")
 	fmt.Fprintf(&b, "    fastboot getvar product\n")

@@ -29,9 +29,29 @@ type Bridge struct {
 
 	// list defaults to List; tests replace it with a scripted USB bus.
 	list func() ([]Info, error)
+	// open defaults to opening the bootloader over USB; tests replace it with
+	// a scripted one, so that real fastboot clients can be run at the bridge.
+	open func(serial string) (*bootloader, error)
 
 	waitMu   sync.Mutex
 	lastWait time.Time
+}
+
+// bootloader is an opened device, as a session needs it.
+type bootloader struct {
+	port         usbPort
+	serial, path string
+	close        func()
+}
+
+// openUSB opens the bootloader on the real bus.
+func (b *Bridge) openUSB(serial string) (*bootloader, error) {
+	dev, err := Open(serial)
+	if err != nil {
+		return nil, err
+	}
+	dev.Timeout = b.Timeout
+	return &bootloader{port: dev, serial: dev.Serial, path: dev.Path, close: dev.Close}, nil
 }
 
 // attached reports whether there is a bootloader this bridge could serve.
@@ -134,7 +154,11 @@ func (b *Bridge) handle(ctx context.Context, conn net.Conn) {
 	}
 	defer b.usb.Unlock()
 
-	dev, err := Open(b.Serial)
+	open := b.open
+	if open == nil {
+		open = b.openUSB
+	}
+	dev, err := open(b.Serial)
 	if err != nil {
 		// Stay on the wire and answer FAIL rather than dropping the connection:
 		// fastboot then prints the reason instead of a bare reset, which is the
@@ -143,11 +167,10 @@ func (b *Bridge) handle(ctx context.Context, conn net.Conn) {
 		serveNoDevice(conn, err.Error())
 		return
 	}
-	dev.Timeout = b.Timeout
-	defer dev.Close()
-	log.Info("bridging", "serial", dev.Serial, "usb", dev.Path)
+	defer dev.close()
+	log.Info("bridging", "serial", dev.serial, "usb", dev.path)
 
-	s := NewSession(dev, NewPacketReader(bufio.NewReaderSize(conn, 256<<10)), NewPacketWriter(conn), log)
+	s := NewSession(dev.port, NewPacketReader(bufio.NewReaderSize(conn, 256<<10)), NewPacketWriter(conn), log)
 	if err := s.Serve(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		log.Warn("session ended", "err", err)
 	}

@@ -15,7 +15,6 @@ import (
 	"log/slog"
 	"net"
 	"os"
-	"os/exec"
 	"os/signal"
 	"strconv"
 	"strings"
@@ -99,6 +98,7 @@ type localOpts struct {
 	timeout      time.Duration
 	idle         time.Duration
 	startADB     bool
+	adbBin       string
 	inject       bool
 	remoteStop   bool
 }
@@ -118,6 +118,8 @@ func bindLocalFlags(fs *flag.FlagSet, o *localOpts) {
 	fs.BoolVar(&o.remoteStop, "remote-shutdown", true,
 		"let the remote side stop radb with \"adb connect "+adbproxy.ShutdownHost+"\"")
 	fs.BoolVar(&o.startADB, "adb", true, "also make sure the local adb server is running")
+	fs.StringVar(&o.adbBin, "adb-bin", "",
+		"program to start the local adb server with (default: adb if installed, else adbgo)")
 	fs.BoolVar(&o.inject, "inject", true,
 		"let the proxy explain states that would otherwise be an empty \"adb devices\"")
 }
@@ -134,13 +136,17 @@ func startLocal(ctx context.Context, o localOpts, log *slog.Logger, stop func(st
 		// adb listens on 127.0.0.1:5037 by default, which is what the proxy
 		// forwards to, so there is nothing to configure -- just make sure it is
 		// up before a remote client comes looking.
-		if _, err := exec.LookPath("adb"); err != nil {
-			return nil, errors.New("adb is not on PATH here. Install Android platform-tools on this machine, " +
-				"or pass -adb=false if an adb server is already running and radb should not start one")
+		tool, err := findADBTool(o.adbBin)
+		if err != nil {
+			return nil, err
 		}
-		log.Info("making sure the local adb server is running", "addr", o.upstream)
-		if out, err := exec.Command("adb", "start-server").CombinedOutput(); err != nil {
-			log.Warn("adb start-server failed; carrying on in case a server is up anyway",
+		port := strconv.Itoa(remote.DefaultADBPort)
+		if _, p, err := net.SplitHostPort(o.upstream); err == nil {
+			port = p
+		}
+		log.Info("making sure the local adb server is running", "addr", o.upstream, "with", tool.Name())
+		if out, err := tool.startServer(port).CombinedOutput(); err != nil {
+			log.Warn(tool.startHint()+" failed; carrying on in case a server is up anyway",
 				"err", err, "output", strings.TrimSpace(string(out)))
 		}
 	}
@@ -298,7 +304,7 @@ func devices() error {
 	addr := fmt.Sprintf("127.0.0.1:%d", remote.DefaultADBPort)
 	fmt.Println("In Android (adb):")
 	if conn, err := net.DialTimeout("tcp", addr, 2*time.Second); err != nil {
-		fmt.Printf("  no adb server is running on %s to ask; adb start-server brings one up\n", addr)
+		fmt.Printf("  no adb server is running on %s to ask; adb start-server (or adbgo server start) brings one up\n", addr)
 	} else {
 		ok, body, err := adbproxy.Ask(conn, "host:devices-l")
 		conn.Close()
@@ -340,8 +346,10 @@ func remoteEnv(args []string) error {
 
 # adb's client speaks to a server over TCP, so this is all adb needs.
 export ADB_SERVER_SOCKET=tcp:127.0.0.1:%d
+# adbgo reads the port from here instead (stock adb understands it too).
+export ANDROID_ADB_SERVER_PORT=%d
 
-# fastboot reads its device from the environment too, so this is all it needs.
+# fastboot and fastbootgo read their device from the environment too.
 export FASTBOOT_DEVICE=tcp:127.0.0.1:%d
 
 # A fastboot too old to know FASTBOOT_DEVICE takes the device on the command
@@ -353,8 +361,8 @@ export RADB_FASTBOOT=tcp:127.0.0.1:%d
 
 # When you are done, this stops radb on the device host -- the tunnel and both
 # bridges with it. It is an ordinary adb command; radb answers it instead of
-# the adb server.
+# the adb server. adbgo connect does the same.
 #     adb connect %s
-`, *adbPort, *fbPort, *fbPort, adbproxy.ShutdownHost)
+`, *adbPort, *adbPort, *fbPort, *fbPort, adbproxy.ShutdownHost)
 	return nil
 }

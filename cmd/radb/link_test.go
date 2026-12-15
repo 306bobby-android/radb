@@ -185,9 +185,16 @@ type linkRun struct {
 
 func runLink(t *testing.T, extra ...string) *linkRun {
 	t.Helper()
-	ssh := startSSHD(t)
 	upstream := freePort(t)
 	startFakeADB(t, upstream, 41)
+	return runLinkTo(t, upstream, extra...)
+}
+
+// runLinkTo is runLink in front of an adb server the caller has already put on
+// the upstream port.
+func runLinkTo(t *testing.T, upstream int, extra ...string) *linkRun {
+	t.Helper()
+	ssh := startSSHD(t)
 
 	r := &linkRun{remoteADB: freePort(t), log: &syncBuffer{}, done: make(chan error, 2)}
 	args := []string{
@@ -269,6 +276,12 @@ func TestLinkStopsAnADBServerHoldingTheRemotePort(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	for _, want := range []string{"stopping it", "remote adb server stopped", "link is up"} {
+		// The port answers a moment before radb has finished checking it and
+		// said so.
+		for deadline := time.Now().Add(10 * time.Second); !strings.Contains(r.log.String(), want) &&
+			time.Now().Before(deadline); {
+			time.Sleep(20 * time.Millisecond)
+		}
 		if !strings.Contains(r.log.String(), want) {
 			t.Errorf("log does not mention %q", want)
 		}
@@ -411,12 +424,12 @@ func TestSSHSessionLendsTheDeviceForAsLongAsItLasts(t *testing.T) {
 	go func() { done <- sshSession(ctx, args, stdinR, &stdout, &stderr) }()
 
 	go func() {
-		fmt.Fprintln(stdinW, "echo env=$ADB_SERVER_SOCKET,$FASTBOOT_DEVICE.")
+		fmt.Fprintln(stdinW, "echo env=$ADB_SERVER_SOCKET,$ANDROID_ADB_SERVER_PORT,$FASTBOOT_DEVICE.")
 		fmt.Fprintln(stdinW, "sleep 3")
 		fmt.Fprintln(stdinW, "exit 7")
 		stdinW.Close()
 	}()
-	want := fmt.Sprintf("env=tcp:127.0.0.1:%d,tcp:127.0.0.1:%d.", remoteADB, remoteFB)
+	want := fmt.Sprintf("env=tcp:127.0.0.1:%[1]d,%[1]d,tcp:127.0.0.1:%[2]d.", remoteADB, remoteFB)
 	deadline := time.Now().Add(30 * time.Second)
 	for !strings.Contains(stdout.String(), want) {
 		select {

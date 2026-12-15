@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -18,10 +19,23 @@ func TestBridgeHangsUpBeforeTheHandshakeWithNoBootloader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var out strings.Builder
+	// Clients are served on their own goroutines, which can still be logging
+	// when the test reads what was logged.
+	var mu sync.Mutex
+	var buf strings.Builder
+	out := writerFunc(func(p []byte) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return buf.Write(p)
+	})
+	logged := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return buf.String()
+	}
 	b := &Bridge{
 		Serial: "WANTED",
-		Log:    slog.New(slog.NewTextHandler(&out, nil)),
+		Log:    slog.New(slog.NewTextHandler(out, nil)),
 		list:   func() ([]Info, error) { return []Info{{Serial: "OTHER", Path: "1-2"}}, nil },
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -42,7 +56,7 @@ func TestBridgeHangsUpBeforeTheHandshakeWithNoBootloader(t *testing.T) {
 	cancel()
 	<-done
 	// A waiting fastboot asks every second; only the first is worth a line.
-	if n := strings.Count(out.String(), "told to wait"); n != 1 {
-		t.Errorf("%d lines for three refusals in a row; want 1:\n%s", n, out.String())
+	if n := strings.Count(logged(), "told to wait"); n != 1 {
+		t.Errorf("%d lines for three refusals in a row; want 1:\n%s", n, logged())
 	}
 }

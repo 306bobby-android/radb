@@ -194,12 +194,13 @@ func (p *Proxy) refuseKill(conn net.Conn) {
 	}
 	p.mu.Unlock()
 	p.log().Warn("refused host:kill", "peer", peer,
-		"note", "usually an adb client whose server version differs from this one")
+		"note", "a stock adb client whose version differs from the server's, or someone asking outright")
 
 	writeFAIL(conn, fmt.Sprintf(
 		"radb refused to kill this adb server: it is shared over a tunnel and other "+
-			"sessions depend on it. Your adb disagrees with its version (this server reports %s), "+
-			"so install platform-tools whose adb matches and retry.", p.serverVersion()))
+			"sessions depend on it. If your adb just complained of a version mismatch, it disagrees "+
+			"with this server (which reports %s): install platform-tools whose adb matches and retry. "+
+			"If you meant to end the link, use: adb connect %s", p.serverVersion(), ShutdownHost))
 }
 
 // devices forwards the request and appends whatever synthetic entries apply.
@@ -492,7 +493,8 @@ func (p *Proxy) Status() string {
 		b.WriteString("no client has tried to kill this server\n")
 		return b.String()
 	}
-	fmt.Fprintf(&b, "! %d refused kill attempt(s) -- each one is an adb client whose\n", len(kills))
+	fmt.Fprintf(&b, "! %d refused kill attempt(s) -- each one is someone asking outright (adb kill-server,\n", len(kills))
+	fmt.Fprintf(&b, "! adbgo server stop), or more often a stock adb client whose\n")
 	fmt.Fprintf(&b, "! server version differs from this server's (%s):\n", p.serverVersion())
 	for _, k := range kills {
 		fmt.Fprintf(&b, "!   %s from %s\n", k.At.Format("2006-01-02 15:04:05"), k.Peer)

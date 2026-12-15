@@ -187,8 +187,9 @@ func sshSession(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	// kept to what bash, zsh, fish and csh all read the same way: exec, env,
 	// and a single-quoted script handed to sh. That script then becomes the
 	// login shell proper, so the session has the PATH a normal login would.
-	command := fmt.Sprintf("exec env ADB_SERVER_SOCKET=tcp:127.0.0.1:%d FASTBOOT_DEVICE=tcp:127.0.0.1:%d "+
-		"RADB_FASTBOOT=tcp:127.0.0.1:%d sh -c 'exec \"${SHELL:-/bin/sh}\" -l'", *adbPort, *fbPort, *fbPort)
+	command := fmt.Sprintf("exec env ADB_SERVER_SOCKET=tcp:127.0.0.1:%[1]d ANDROID_ADB_SERVER_PORT=%[1]d "+
+		"FASTBOOT_DEVICE=tcp:127.0.0.1:%[2]d "+
+		"RADB_FASTBOOT=tcp:127.0.0.1:%[2]d sh -c 'exec \"${SHELL:-/bin/sh}\" -l'", *adbPort, *fbPort)
 
 	var shellArgs []string
 	if _, err := os.Stat(mux); err == nil {

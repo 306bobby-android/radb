@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os/exec"
 	"strings"
 	"time"
 
@@ -22,11 +21,11 @@ func doctor(args []string) error {
 	adbPort := fs.Int("adb-port", remote.DefaultADBPort, "adb server port to probe")
 	fbPort := fs.Int("fastboot-port", remote.DefaultFastbootPort, "fastboot bridge port to probe")
 	proxyPort := fs.Int("adb-proxy-port", remote.DefaultProxyPort, "adb proxy port to probe")
+	adbBin := fs.String("adb-bin", "", "adb program to report on (default: adb if installed, else adbgo)")
 	fs.Parse(args)
 
-	adbVer := checkADB()
-	checkADBServer(*adbPort)
-	checkADBDevices()
+	tool, adbVer := checkADB(*adbBin)
+	checkADBServer(*adbPort, tool)
 	checkFastbootUSB()
 	checkBridge(*fbPort)
 	checkProxy(*proxyPort)
@@ -34,17 +33,19 @@ func doctor(args []string) error {
 	fmt.Println()
 	fmt.Println("On the remote machine:")
 	fmt.Printf("  export ADB_SERVER_SOCKET=tcp:127.0.0.1:%d\n", *adbPort)
+	fmt.Printf("  export ANDROID_ADB_SERVER_PORT=%d     # for adbgo\n", *adbPort)
 	fmt.Printf("  export FASTBOOT_DEVICE=tcp:127.0.0.1:%d\n", *fbPort)
-	fmt.Println("  (radb ssh USER@HOST sets both and opens the shell for you)")
+	fmt.Println("  (radb ssh USER@HOST sets these and opens the shell for you)")
 	if adbVer != "" {
 		fmt.Println()
-		fmt.Printf("  The remote adb client should be %s. A client that disagrees about the\n", adbVer)
-		fmt.Println("  server version tries to kill the server and start its own; the proxy")
-		fmt.Println("  refuses, tells that client why, and records it here.")
+		fmt.Printf("  The server here is %s. A stock adb client on the remote\n", adbVer)
+		fmt.Println("  machine has to agree with the protocol version above: one that does not")
+		fmt.Println("  tries to kill the server and start its own; the proxy refuses, tells that")
+		fmt.Println("  client why, and records it here. adbgo as the client makes no such check.")
 	}
 	fmt.Println()
 	fmt.Println("  To stop radb from the remote machine, without an ssh session back:")
-	fmt.Printf("      adb connect %s\n", adbproxy.ShutdownHost)
+	fmt.Printf("      adb connect %s          (or adbgo connect %[1]s)\n", adbproxy.ShutdownHost)
 	return nil
 }
 
@@ -81,47 +82,63 @@ func ok(format string, a ...any)   { fmt.Printf("  ok    %s\n", fmt.Sprintf(form
 func bad(format string, a ...any)  { fmt.Printf("  FAIL  %s\n", fmt.Sprintf(format, a...)) }
 func warn(format string, a ...any) { fmt.Printf("  warn  %s\n", fmt.Sprintf(format, a...)) }
 
-// checkADB reports the local adb version, which both ends have to agree on.
-func checkADB() string {
-	out, err := exec.Command("adb", "version").Output()
+// checkADB reports which adb is installed here and its version. For stock adb
+// that is a number both ends have to agree on.
+func checkADB(name string) (adbTool, string) {
+	tool, err := findADBTool(name)
 	if err != nil {
-		bad("adb not runnable: %v", err)
-		return ""
+		bad("%v", err)
+		return adbTool{}, ""
 	}
-	line := strings.SplitN(strings.TrimSpace(string(out)), "\n", 2)[0]
-	ok("%s", line)
-	return line
+	line, err := tool.version()
+	if err != nil {
+		bad("%s is not runnable: %v", tool.path, err)
+		return tool, ""
+	}
+	ok("%s (%s)", line, tool.path)
+	return tool, line
 }
 
-func checkADBServer(port int) {
+// checkADBServer asks the server itself, rather than an adb client, so that it
+// does not matter which adb is installed -- or whether one is at all.
+func checkADBServer(port int, tool adbTool) {
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	hint := "adb start-server, or adbgo server start"
+	if tool.path != "" {
+		hint = tool.startHint()
+	}
 	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
 	if err != nil {
-		bad("adb server not listening on %s (run: adb start-server)", addr)
+		bad("adb server not listening on %s (run: %s)", addr, hint)
 		return
 	}
+	v, err := adbproxy.Version(conn)
 	conn.Close()
-	ok("adb server listening on %s", addr)
-}
-
-func checkADBDevices() {
-	out, err := exec.Command("adb", "devices", "-l").Output()
 	if err != nil {
-		bad("adb devices failed: %v", err)
+		bad("something is listening on %s but it is not an adb server: %v", addr, err)
 		return
 	}
-	var found []string
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n")[1:] {
+	ok("adb server listening on %s, protocol version %d", addr, v)
+
+	conn, err = net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	answered, body, err := adbproxy.Ask(conn, "host:devices-l")
+	if err != nil || !answered {
+		bad("the adb server on %s would not list its devices: %s %v", addr, body, err)
+		return
+	}
+	found := 0
+	for _, line := range strings.Split(body, "\n") {
 		if line = strings.TrimSpace(line); line != "" {
-			found = append(found, line)
+			ok("adb device: %s", strings.Join(strings.Fields(line), " "))
+			found++
 		}
 	}
-	if len(found) == 0 {
+	if found == 0 {
 		warn("no devices in adb mode (fine if the device is sitting in the bootloader)")
-		return
-	}
-	for _, d := range found {
-		ok("adb device: %s", d)
 	}
 }
 
